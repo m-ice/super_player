@@ -402,6 +402,8 @@ class SuperPlayerViewState extends State<SuperPlayerView> with WidgetsBindingObs
           _playController.getCurrentController().resume();
         }
         if (_playController.playerType == SuperPlayerType.VOD) {
+          // A paused player also needs a redraw after the Android window or
+          // Surface has been recreated while the app was in the background.
           _playController._vodPlayerController.reDraw();
         }
         checkBrightness();

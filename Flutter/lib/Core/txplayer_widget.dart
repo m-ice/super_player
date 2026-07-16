@@ -57,7 +57,8 @@ class TXPlayerVideoState extends State<TXPlayerVideo> {
   @override
   void didUpdateWidget(covariant TXPlayerVideo oldWidget) {
     super.didUpdateWidget(oldWidget);
-   if (oldWidget.renderViewType != widget.renderViewType) {
+   if (oldWidget.renderViewType != widget.renderViewType ||
+       oldWidget.androidSurfacePassThrough != widget.androidSurfacePassThrough) {
       setState(() {
         _platformViewKey = UniqueKey();
       });

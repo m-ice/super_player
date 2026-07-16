@@ -104,6 +104,14 @@ public class FTXSurfaceView extends SurfaceView implements FTXRenderCarrier {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        if (!mPassThrough && null != mPlayer && null != mSurface && mSurface.isValid()) {
+            if (null == mRender) {
+                mRender = new FTXEGLRender(1080, 720);
+            }
+            // onDetachedFromWindow stops OES rendering while the player may
+            // still be alive. Rebind and restart it when the View returns.
+            updateHostSurface(mSurface);
+        }
     }
 
     @Override
@@ -155,8 +163,15 @@ public class FTXSurfaceView extends SurfaceView implements FTXRenderCarrier {
                 }
             } else {
                 if (null != mPlayer) {
-                    surfaceHost.setSurface(mRender.getInputSurface());
-                    updateRenderSizeIfCan();
+                    Surface inputSurface = mRender.getInputSurface();
+                    if (null == inputSurface || !inputSurface.isValid()) {
+                        // The renderer releases its input Surface when the
+                        // window is detached. Recreate it on rebind.
+                        connectPlayer(surfaceHost);
+                    } else {
+                        surfaceHost.setSurface(inputSurface);
+                        updateRenderSizeIfCan();
+                    }
                 } else {
                     mRender.stopRender();
                 }

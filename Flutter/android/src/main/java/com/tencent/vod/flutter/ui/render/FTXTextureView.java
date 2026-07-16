@@ -114,8 +114,17 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
         LiteavLog.i(TAG, "called bindPlayer " + surfaceHost + ", view:" + FTXTextureView.this.hashCode());
         if (mPlayer == surfaceHost) {
             if (null != mPlayer) {
-                surfaceHost.setSurface(mRender.getInputSurface());
-                updateRenderSizeIfCan();
+                Surface inputSurface = mRender.getInputSurface();
+                if (null == inputSurface || !inputSurface.isValid()) {
+                    // stopRender() can release the EGL input Surface while the
+                    // PlatformView remains alive during an Activity switch.
+                    // Recreate it from the current output Surface instead of
+                    // rebinding the invalid object.
+                    connectPlayer(surfaceHost);
+                } else {
+                    surfaceHost.setSurface(inputSurface);
+                    updateRenderSizeIfCan();
+                }
                 LiteavLog.w(TAG, "bindPlayer interrupt ,player: " + surfaceHost + " is equal before, view:"
                         + FTXTextureView.this.hashCode());
             } else {
@@ -191,6 +200,13 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         LiteavLog.i(TAG, "target onAttachedToWindow,view:" + hashCode());
+        if (null != mPlayer && null != mSurface && mSurface.isValid()) {
+            // onDetachedFromWindow stops the EGL renderer. The TextureView may
+            // be reattached with the same SurfaceTexture, so restart the
+            // renderer explicitly instead of waiting for another availability
+            // callback that may never arrive.
+            updateHostSurface(mSurface);
+        }
     }
 
     @Override

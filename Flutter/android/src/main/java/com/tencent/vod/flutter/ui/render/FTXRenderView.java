@@ -79,7 +79,7 @@ public class FTXRenderView implements PlatformView {
             LiteavLog.i(TAG, "setPlayer, player is not equal, old:" + mBasePlayer
                     + ",new:" + player + ", view:" + hashCode());
             if (null != mBasePlayer) {
-                mBasePlayer.setRenderView(null);
+                mBasePlayer.detachRenderView(mViewId);
                 mTextureView.removeAllSurfaceListener();
                 clearTexture();
             }
@@ -109,7 +109,7 @@ public class FTXRenderView implements PlatformView {
     public void dispose() {
         mFactory.removeByViewId(mViewId);
         if (null != mBasePlayer) {
-            mBasePlayer.setRenderView(null);
+            mBasePlayer.detachRenderView(mViewId);
         }
         mContainer.setCarrier(null);
         mBasePlayer = null;

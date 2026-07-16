@@ -23,12 +23,30 @@ public abstract class FTXVodPlayerRenderHost extends FTXBasePlayer implements FT
         if (null != renderView) {
             LiteavLog.i(TAG, "start setUpPlayerView:" + renderView.getViewId() + ", player:" + hashCode());
             mCurRenderView = renderView;
+            attachRenderView(renderView.getViewId());
             renderView.setPlayer(this);
         } else {
             LiteavLog.w(TAG, "start setUpPlayerView met null view, reset player, player:" + hashCode());
-            mCurRenderView = null;
-            setRenderView(null);
+            int attachedViewId = getAttachedViewId();
+            if (attachedViewId != -1) {
+                detachRenderView(attachedViewId);
+            } else {
+                mCurRenderView = null;
+                setRenderView(null);
+            }
         }
+    }
+
+    @Override
+    public void detachRenderView(int viewId) {
+        if (!isAttachedToRenderView(viewId)) {
+            LiteavLog.i(TAG, "ignore detach for stale viewId:" + viewId
+                    + ", currentViewId:" + getAttachedViewId() + ", player:" + hashCode());
+            return;
+        }
+        setRenderView(null);
+        mCurRenderView = null;
+        clearAttachedRenderView(viewId);
     }
 
     @Override

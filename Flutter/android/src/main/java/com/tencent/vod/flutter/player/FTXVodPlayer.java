@@ -124,6 +124,13 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
             = new TXFlutterEngineHolder.TXAppStatusListener() {
         @Override
         public void onResume() {
+            // Activity/window recreation can stop the carrier renderer without
+            // destroying the player. Reattach and redraw even when playback is
+            // paused so the last decoded frame can be restored.
+            if (mVodPlayer != null && mCurRenderView != null) {
+                mCurRenderView.setPlayer(FTXVodPlayer.this);
+                reDraw();
+            }
             if (mNeedPipResume) {
                 mNeedPipResume = false;
                 playerResume();
@@ -164,6 +171,7 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
             stopPlay(true);
             mVodPlayer.setPlayerView((TXCloudVideoView) null);
             setRenderView(null);
+            clearAttachedRenderView(getAttachedViewId());
             mVodPlayer = null;
         }
         mCurrentRotation = 0;

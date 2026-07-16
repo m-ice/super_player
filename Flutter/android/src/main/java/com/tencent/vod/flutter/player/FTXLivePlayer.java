@@ -103,6 +103,11 @@ public class FTXLivePlayer extends FTXLivePlayerRenderHost implements TXFlutterL
             = new TXFlutterEngineHolder.TXAppStatusListener() {
         @Override
         public void onResume() {
+            if (mLivePlayer != null && mCurRenderView != null) {
+                // Reapply the current native render target when the Activity
+                // returns without a new SurfaceTexture callback.
+                setRenderView(mCurRenderView.getRenderView());
+            }
             if (mNeedPipResume) {
                 mNeedPipResume = false;
                 resumePlayer();
@@ -143,6 +148,7 @@ public class FTXLivePlayer extends FTXLivePlayerRenderHost implements TXFlutterL
         if (mLivePlayer != null) {
             stopPlay(true);
             setRenderView(null);
+            clearAttachedRenderView(getAttachedViewId());
             mLivePlayer = null;
         }
         if (null != mObserver && !mObserver.mSnapShortThreadMgr.isTerminated()) {

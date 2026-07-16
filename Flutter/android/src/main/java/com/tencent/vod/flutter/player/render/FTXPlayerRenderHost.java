@@ -9,6 +9,9 @@ public interface FTXPlayerRenderHost {
 
     void setUpPlayerView(FTXRenderView renderView);
 
+    /** Detaches only when viewId is still this player's current render target. */
+    void detachRenderView(int viewId);
+
     void setRenderView(FTXRenderCarrier textureView);
 
 }

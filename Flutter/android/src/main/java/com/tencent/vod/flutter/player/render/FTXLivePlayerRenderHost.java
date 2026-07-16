@@ -24,15 +24,36 @@ public abstract class FTXLivePlayerRenderHost extends FTXBasePlayer implements F
         if (null != renderView) {
             LiteavLog.i(TAG, "start setUpPlayerView:" + renderView.getViewId() + ", player:" + hashCode());
             mCurRenderView = renderView;
+            attachRenderView(renderView.getViewId());
             renderView.setPlayer(this);
         } else {
             LiteavLog.w(TAG, "start setUpPlayerView met null view, reset player, player:" + hashCode());
-            setRenderView(null);
-            if (null != mCurRenderView && null != mCurRenderView.getRenderView()) {
-                mCurRenderView.getRenderView().removeSurfaceTextureListener(this);
+            int attachedViewId = getAttachedViewId();
+            if (attachedViewId != -1) {
+                detachRenderView(attachedViewId);
+            } else {
+                setRenderView(null);
+                if (null != mCurRenderView && null != mCurRenderView.getRenderView()) {
+                    mCurRenderView.getRenderView().removeSurfaceTextureListener(this);
+                }
+                mCurRenderView = null;
             }
-            mCurRenderView = null;
         }
+    }
+
+    @Override
+    public void detachRenderView(int viewId) {
+        if (!isAttachedToRenderView(viewId)) {
+            LiteavLog.i(TAG, "ignore detach for stale viewId:" + viewId
+                    + ", currentViewId:" + getAttachedViewId() + ", player:" + hashCode());
+            return;
+        }
+        setRenderView(null);
+        if (null != mCurRenderView && null != mCurRenderView.getRenderView()) {
+            mCurRenderView.getRenderView().removeSurfaceTextureListener(this);
+        }
+        mCurRenderView = null;
+        clearAttachedRenderView(viewId);
     }
 
     @Override
