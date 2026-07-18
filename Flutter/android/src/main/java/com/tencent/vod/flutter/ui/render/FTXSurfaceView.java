@@ -295,8 +295,23 @@ public class FTXSurfaceView extends SurfaceView implements FTXRenderCarrier {
 
     @Override
     public void reDrawVod(boolean isForcePullFrame) {
+        reDrawVod(isForcePullFrame, null);
+    }
+
+    @Override
+    public void reDrawVod(
+            boolean isForcePullFrame,
+            FTXEGLRender.OnFramePresentedListener onFramePresented) {
         if (!mPassThrough && null != mRender) {
-            mRender.refreshRender(isForcePullFrame);
+            mRender.refreshRender(isForcePullFrame, onFramePresented);
+        }
+    }
+
+    @Override
+    public void awaitNextDecodedFramePresented(
+            FTXEGLRender.OnFramePresentedListener onFramePresented) {
+        if (!mPassThrough && mRender != null) {
+            mRender.awaitNextDecodedFramePresented(onFramePresented);
         }
     }
 

@@ -62,6 +62,10 @@ abstract class TXPlayType {
 }
 
 abstract class TXVodPlayEvent {
+  /// Android VOD resume 前的缓存帧已经完成 Texture 提交（SuperPlayer Flutter 插件事件）。
+  static const PLAY_EVT_RESUME_FRAME_RENDERED = 10001;
+  /// Android VOD 解码首帧已经由 EGL 消费并更新到 TextureView。
+  static const PLAY_EVT_FIRST_FRAME_RENDERED = 10002;
   // Invalid license, call failed.
   // license 不合法，调用失败
   static const PLAY_EVT_ERROR_INVALID_LICENSE = -5;

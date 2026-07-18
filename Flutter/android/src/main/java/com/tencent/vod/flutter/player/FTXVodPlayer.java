@@ -73,6 +73,9 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
         FtxMessages.TXFlutterVodPlayerApi, FtxMessages.VoidResult {
 
     private static final String TAG = "FTXVodPlayer";
+    // Flutter 侧用于确认 resume 前缓存帧已经提交到 Texture 的插件事件，不与 LiteAV SDK 事件冲突。
+    private static final int PLAY_EVT_RESUME_FRAME_RENDERED = 10001;
+    private static final int PLAY_EVT_FIRST_FRAME_RENDERED = 10002;
 
     private FlutterPlugin.FlutterPluginBinding mFlutterPluginBinding;
 
@@ -93,6 +96,7 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
     private long mCurrentRenderMode = FTXPlayerConstants.FTXRenderMode.FULL_FILL_CONTAINER;
     private float mCurrentRotation = 0;
     private TXVodPlayConfig mCurConfig = new TXVodPlayConfig();
+    private int mResumeRenderGeneration = 0;
     private final FTXPIPManager.PipCallback mPipCallback = new FTXPIPManager.PipCallback() {
         @Override
         public void onPipResult(TXPipResult result) {
@@ -239,21 +243,33 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
             LiteavLog.i(TAG, "onPlayEvent:" + event + "," + bundle.getString(TXLiveConstants.EVT_DESCRIPTION));
         }
         if (event == TXLiveConstants.PLAY_EVT_RCV_FIRST_I_FRAME) {
-            // delay fir
-            mUIHandler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    mVodFlutterApi.onPlayerEvent(TXCommonUtil.getParams(event, bundle), FTXVodPlayer.this);
-                }
-            }, 200);
-        } else {
-            mUIHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    mVodFlutterApi.onPlayerEvent(TXCommonUtil.getParams(event, bundle), FTXVodPlayer.this);
-                }
-            });
+            final FTXRenderCarrier carrier = getCurCarrier();
+            if (carrier != null) {
+                carrier.awaitNextDecodedFramePresented(
+                        new FTXEGLRender.OnFramePresentedListener() {
+                            @Override
+                            public void onFramePresented(boolean presented) {
+                                if (!presented) return;
+                                mUIHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (mVodPlayer == null) return;
+                                        final Map<String, Object> renderedEvent = new HashMap<>();
+                                        renderedEvent.put("event", PLAY_EVT_FIRST_FRAME_RENDERED);
+                                        renderedEvent.put("description", "first_frame_rendered");
+                                        mVodFlutterApi.onPlayerEvent(renderedEvent, FTXVodPlayer.this);
+                                    }
+                                });
+                            }
+                        });
+            }
         }
+        mUIHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                mVodFlutterApi.onPlayerEvent(TXCommonUtil.getParams(event, bundle), FTXVodPlayer.this);
+            }
+        });
     }
 
     @Override
@@ -464,6 +480,7 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
     }
 
     void playerPause() {
+        mResumeRenderGeneration++;
         if (mVodPlayer != null) {
             mVodPlayer.pause();
             if (mPipManager.isInPipMode()) {
@@ -474,7 +491,32 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
 
     void playerResume() {
         if (mVodPlayer != null) {
-            mVodPlayer.resume();
+            final int generation = ++mResumeRenderGeneration;
+            final FTXRenderCarrier carrier = getCurCarrier();
+            if (carrier == null) {
+                mVodPlayer.resume();
+                return;
+            }
+            // 缓存帧呈现与解码恢复必须串行：不能在缓存帧还未写入 Texture 时就让
+            // 解码器改写 Surface，否则 Flutter 在封面淡出时仍会看到一帧空内容。
+            carrier.reDrawVod(false, new FTXEGLRender.OnFramePresentedListener() {
+                    @Override
+                    public void onFramePresented(final boolean cacheFramePresented) {
+                        mUIHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (generation != mResumeRenderGeneration || mVodPlayer == null) return;
+                                mVodPlayer.resume();
+                                if (cacheFramePresented) {
+                                    final Map<String, Object> event = new HashMap<>();
+                                    event.put("event", PLAY_EVT_RESUME_FRAME_RENDERED);
+                                    event.put("description", "resume_frame_rendered");
+                                    mVodFlutterApi.onPlayerEvent(event, FTXVodPlayer.this);
+                                }
+                            }
+                        });
+                    }
+                });
         }
     }
 

@@ -34,6 +34,10 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
     private int mViewHeight = 0;
     private float mRotation = 0;
     private FTXEGLRender mRender;
+    // TextureView 的 buffer 真正被 Android View 消费后才会回调。不能把 EGL
+    // swapBuffers 当作 Flutter PlatformView 已可见：二者之间仍可能隔一个合成帧。
+    private volatile FTXEGLRender.OnFramePresentedListener mNextTextureFramePresented;
+    private volatile FTXEGLRender.OnFramePresentedListener mNextDecodedTextureFramePresented;
     private final Object mLayoutLock = new Object();
     private final TextureViewInnerListener mSurfaceListenerDelegate = new TextureViewInnerListener(this);
 
@@ -193,6 +197,8 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         LiteavLog.i(TAG, "target onDetachedFromWindow,view:" + hashCode());
+        mNextTextureFramePresented = null;
+        mNextDecodedTextureFramePresented = null;
         mRender.stopRender();
     }
 
@@ -200,12 +206,12 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         LiteavLog.i(TAG, "target onAttachedToWindow,view:" + hashCode());
-        if (null != mPlayer && null != mSurface && mSurface.isValid()) {
-            // onDetachedFromWindow stops the EGL renderer. The TextureView may
-            // be reattached with the same SurfaceTexture, so restart the
-            // renderer explicitly instead of waiting for another availability
-            // callback that may never arrive.
+        // detach 会 stopRender：它同时结束 EGL 线程并释放给解码器的输入 Surface。
+        // Flutter AndroidView 在全屏路由往返时可复用同一个 TextureView；若此处不重建
+        // 渲染链路，TXVod 的音频能 resume，但后续视频帧永远不会再被消费和提交。
+        if (mPlayer != null && mSurface != null && mSurface.isValid()) {
             updateHostSurface(mSurface);
+            updateRenderSizeIfCan();
         }
     }
 
@@ -244,9 +250,46 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
 
     @Override
     public void reDrawVod(boolean isForcePullFrame) {
+        reDrawVod(isForcePullFrame, null);
+    }
+
+    @Override
+    public void reDrawVod(
+            boolean isForcePullFrame,
+            final FTXEGLRender.OnFramePresentedListener onFramePresented) {
         if (null != mRender) {
-            mRender.refreshRender(isForcePullFrame);
+            // 回调必须在 onSurfaceTextureUpdated 中触发，那里才是 TextureView 已接收
+            // 到 buffer 的边界；EGL 的 swapBuffers 成功尚不足以代表 Flutter 可见。
+            mRender.refreshRender(isForcePullFrame,
+                    new FTXEGLRender.OnFramePresentedListener() {
+                        @Override
+                        public void onFramePresented(boolean presented) {
+                            if (onFramePresented == null) return;
+                            if (!presented) {
+                                onFramePresented.onFramePresented(false);
+                                return;
+                            }
+                            mNextTextureFramePresented = onFramePresented;
+                        }
+                    });
         }
+    }
+
+    @Override
+    public void awaitNextDecodedFramePresented(
+            final FTXEGLRender.OnFramePresentedListener onFramePresented) {
+        if (mRender == null || onFramePresented == null) return;
+        mRender.awaitNextDecodedFramePresented(
+                new FTXEGLRender.OnFramePresentedListener() {
+                    @Override
+                    public void onFramePresented(boolean presented) {
+                        if (!presented) {
+                            onFramePresented.onFramePresented(false);
+                            return;
+                        }
+                        mNextDecodedTextureFramePresented = onFramePresented;
+                    }
+                });
     }
 
     @Override
@@ -316,7 +359,19 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
 
         @Override
         public void onSurfaceTextureUpdated(@NonNull SurfaceTexture surface) {
-
+            final FTXEGLRender.OnFramePresentedListener decodedListener =
+                    mContainer.mNextDecodedTextureFramePresented;
+            if (decodedListener != null) {
+                mContainer.mNextDecodedTextureFramePresented = null;
+                decodedListener.onFramePresented(true);
+            }
+            final FTXEGLRender.OnFramePresentedListener listener =
+                    mContainer.mNextTextureFramePresented;
+            if (listener == null) {
+                return;
+            }
+            mContainer.mNextTextureFramePresented = null;
+            listener.onFramePresented(true);
         }
     }
 }

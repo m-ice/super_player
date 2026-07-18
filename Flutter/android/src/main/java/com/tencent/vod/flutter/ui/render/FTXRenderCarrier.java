@@ -21,6 +21,13 @@ public interface FTXRenderCarrier {
 
     void reDrawVod(boolean isForcePullFrame);
 
+    void reDrawVod(
+            boolean isForcePullFrame,
+            FTXEGLRender.OnFramePresentedListener onFramePresented);
+
+    void awaitNextDecodedFramePresented(
+            FTXEGLRender.OnFramePresentedListener onFramePresented);
+
     void addSurfaceTextureListener(FTXCarrierSurfaceListener listener);
 
     void removeSurfaceTextureListener(FTXCarrierSurfaceListener listener);

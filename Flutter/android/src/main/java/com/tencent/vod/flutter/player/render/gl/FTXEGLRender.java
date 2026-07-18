@@ -71,6 +71,14 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     private Choreographer mChoreographer;
     // 剩余需要刷新的 VSync 帧数（仅在渲染线程读写，无需加锁）
     private int mRefreshFramesLeft = 0;
+    // 仅用于一次恢复帧提交确认；所有读写均在渲染线程完成。
+    private OnFramePresentedListener mNextRefreshFramePresented;
+    private OnFramePresentedListener mNextDecodedFramePresented;
+    private volatile long mDecodedFrameSerial = 0;
+
+    public interface OnFramePresentedListener {
+        void onFramePresented(boolean presented);
+    }
 
     /**
      * 与硬件 VSync 信号对齐的自调度回调。
@@ -82,7 +90,8 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
         public void doFrame(long frameTimeNanos) {
             mLock.lock();
             try {
-                startDrawSurface(false);
+                final boolean presented = startDrawSurface(false);
+                notifyRefreshFramePresented(presented);
             } finally {
                 mLock.unlock();
             }
@@ -129,29 +138,34 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
                 public void run() {
                     if (!mIsFirstFrame) {
                         mLock.lock();
-                        startDrawSurface(true);
+                        final boolean presented = startDrawSurface(true);
+                        notifyDecodedFramePresented(presented);
                         mLock.unlock();
                     } else {
                         mIsFirstFrame = false;
-                        refreshRender(true);
+                        mLock.lock();
+                        final boolean presented = startDrawSurface(true);
+                        notifyDecodedFramePresented(presented);
+                        mLock.unlock();
+                        refreshRender(false);
                     }
                 }
             });
         }
     }
 
-    private synchronized void startDrawSurface(boolean isNewFrame) {
+    private synchronized boolean startDrawSurface(boolean isNewFrame) {
         try {
             if (!mStart) {
                 LiteavLog.e(TAG, "draw thread is dead");
-                return;
+                return false;
             }
             saveCurrentEglEnvironment();
             if (!makeCurrent(1)) {
-                return;
+                return false;
             }
             if (!mOutPutSurface.isValid()) {
-                return;
+                return false;
             }
 
             mCurrentTime = System.currentTimeMillis();
@@ -161,12 +175,12 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
                     mSurfaceTexture.updateTexImage();
                 } catch (Exception e) {
                     LiteavLog.e(TAG, "updateTexImage failed: " + e.getMessage());
-                    return;
+                    return false;
                 }
             }
 
             mTextureRender.drawFrame();
-            swapBuffers();
+            final boolean framePresented = swapBuffers();
             mPreTime = mCurrentTime;
 
             // 如果启用了帧复制，在绘制前复制一份纹理
@@ -174,8 +188,10 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
                 copyFrameForTRTC();
             }
 
+            return framePresented;
         } catch (Exception e) {
             LiteavLog.e(TAG, "startDrawSurface error: " + e);
+            return false;
         } finally {
             restoreEglEnvironment();
         }
@@ -570,17 +586,30 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     public void refreshRender(final boolean isForcePullFrame) {
+        refreshRender(isForcePullFrame, null);
+    }
+
+    public void refreshRender(
+            final boolean isForcePullFrame,
+            final OnFramePresentedListener onFramePresented) {
         if (null == mDrawHandler) {
+            if (onFramePresented != null) {
+                onFramePresented.onFramePresented(false);
+            }
             return;
         }
         mDrawHandler.post(new Runnable() {
             @Override
             public void run() {
+                if (onFramePresented != null) {
+                    mNextRefreshFramePresented = onFramePresented;
+                }
                 // 强制拉帧：立即同步执行一次 updateTexImage，保证首帧/seek 后画面及时更新
                 if (isForcePullFrame) {
                     mLock.lock();
                     try {
-                        startDrawSurface(true);
+                        final boolean presented = startDrawSurface(true);
+                        notifyRefreshFramePresented(presented);
                     } finally {
                         mLock.unlock();
                     }
@@ -590,11 +619,51 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
                 boolean needSchedule = (mRefreshFramesLeft <= 0);
                 mRefreshFramesLeft = REFRESH_FRAME_COUNT;
 
-                if (needSchedule && mChoreographer != null) {
-                    mChoreographer.postFrameCallback(mRefreshFrameCallback);
+                if (needSchedule) {
+                    if (mChoreographer != null) {
+                        mChoreographer.postFrameCallback(mRefreshFrameCallback);
+                    } else {
+                        notifyRefreshFramePresented(false);
+                    }
                 }
             }
         });
+    }
+
+    private void notifyRefreshFramePresented(boolean presented) {
+        if (mNextRefreshFramePresented == null) return;
+        final OnFramePresentedListener listener = mNextRefreshFramePresented;
+        mNextRefreshFramePresented = null;
+        listener.onFramePresented(presented);
+    }
+
+    /** 等待下一帧由解码器输入并成功提交到 EGL 输出 Surface。 */
+    public void awaitNextDecodedFramePresented(final OnFramePresentedListener listener) {
+        if (listener == null) return;
+        final long observedSerial = mDecodedFrameSerial;
+        if (mDrawHandler == null) {
+            listener.onFramePresented(false);
+            return;
+        }
+        mDrawHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (mDecodedFrameSerial > observedSerial) {
+                    listener.onFramePresented(true);
+                    return;
+                }
+                mNextDecodedFramePresented = listener;
+            }
+        });
+    }
+
+    private void notifyDecodedFramePresented(boolean presented) {
+        if (!presented) return;
+        mDecodedFrameSerial++;
+        if (mNextDecodedFramePresented == null) return;
+        final OnFramePresentedListener listener = mNextDecodedFramePresented;
+        mNextDecodedFramePresented = null;
+        listener.onFramePresented(true);
     }
 
     public synchronized void resumeRender() {
