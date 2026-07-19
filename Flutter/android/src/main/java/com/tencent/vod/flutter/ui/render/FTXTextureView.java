@@ -223,7 +223,17 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
 
     private void updateHostSurface(Surface surface) {
         if (null != mPlayer) {
-            mRender.initOpengl(surface);
+            LiteavLog.i(TAG, "updateHostSurface start, view=" + hashCode()
+                    + ", surface=" + (surface == null ? "null" : surface.hashCode())
+                    + ", player=" + mPlayer.hashCode()
+                    + ", thread=" + Thread.currentThread().getName());
+            if (!mRender.initOpengl(surface)) {
+                LiteavLog.e(TAG, "updateHostSurface failed to init EGL, view=" + hashCode()
+                        + ", surface=" + (surface == null ? "null" : surface.hashCode())
+                        + ", player=" + mPlayer.hashCode()
+                        + ", thread=" + Thread.currentThread().getName());
+                return;
+            }
             mPlayer.setSurface(mRender.getInputSurface());
             mRender.startRender();
         }
@@ -327,7 +337,10 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
 
         @Override
         public void onSurfaceTextureAvailable(@NonNull SurfaceTexture surfaceTexture, int width, int height) {
-            LiteavLog.v(TAG, "onSurfaceTextureAvailable");
+            LiteavLog.i(TAG, "onSurfaceTextureAvailable, view=" + mContainer.hashCode()
+                    + ", texture=" + surfaceTexture.hashCode()
+                    + ", size=" + width + "x" + height
+                    + ", thread=" + Thread.currentThread().getName());
             mContainer.applySurfaceConfig(surfaceTexture, width, height);
             mContainer.updateRenderSizeIfCan();
             for (FTXCarrierSurfaceListener listener : mExternalSurfaceListeners) {
@@ -337,7 +350,9 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
 
         @Override
         public void onSurfaceTextureSizeChanged(@NonNull SurfaceTexture surface, int width, int height) {
-            LiteavLog.v(TAG, "onSurfaceTextureSizeChanged " + width + "x" + height);
+            LiteavLog.i(TAG, "onSurfaceTextureSizeChanged, view=" + mContainer.hashCode()
+                    + ", texture=" + surface.hashCode() + ", size=" + width + "x" + height
+                    + ", thread=" + Thread.currentThread().getName());
             mContainer.applySurfaceConfig(surface, width, height);
             // resize is truly completed at this moment, sync viewport with real size and force redraw
             if (null != mContainer.mRender) {
@@ -348,12 +363,26 @@ public class FTXTextureView extends TextureView implements FTXRenderCarrier {
 
         @Override
         public boolean onSurfaceTextureDestroyed(@NonNull SurfaceTexture surface) {
-            LiteavLog.v(TAG, "onSurfaceTextureDestroyed:" + mContainer.mSurface);
+            LiteavLog.i(TAG, "onSurfaceTextureDestroyed start, view=" + mContainer.hashCode()
+                    + ", texture=" + surface.hashCode()
+                    + ", outputSurface=" + (mContainer.mSurface == null ? "null" : mContainer.mSurface.hashCode())
+                    + ", thread=" + Thread.currentThread().getName());
+            // SurfaceTexture destruction can race with onDetachedFromWindow.
+            // stopRender is idempotent and uses the same EGL lifecycle lock,
+            // so the old EGL surface is fully torn down before a new one can
+            // be initialized from onSurfaceTextureAvailable.
+            mContainer.mRender.stopRender();
             for (FTXCarrierSurfaceListener listener : mExternalSurfaceListeners) {
                 listener.onSurfaceTextureDestroyed(mContainer.mSurface);
             }
+            if (mContainer.mSurface != null) {
+                mContainer.mSurface.release();
+            }
             mContainer.mSurface = null;
             mContainer.mSurfaceTexture = null;
+            LiteavLog.i(TAG, "onSurfaceTextureDestroyed end, view=" + mContainer.hashCode()
+                    + ", texture=" + surface.hashCode()
+                    + ", thread=" + Thread.currentThread().getName());
             return false;
         }
 

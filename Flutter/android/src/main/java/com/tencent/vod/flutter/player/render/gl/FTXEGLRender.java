@@ -50,7 +50,7 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     private int mWidth;
     private int mHeight;
     private float mRotation = 0;
-    private boolean mStart = false;
+    private volatile boolean mStart = false;
     private final Lock mLock = new ReentrantLock();
     private long mPreTime = 0;
     private long mCurrentTime;
@@ -63,6 +63,12 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     private Handler mDrawHandler = null;
     private boolean isReleased = false;
     private boolean mIsFirstFrame = false;
+    /**
+     * EGL lifecycle generation. A queued callback from an older Surface must
+     * never operate on a newly created EGL surface.
+     */
+    private volatile long mRenderGeneration = 0;
+    private volatile boolean mEglFailed = false;
 
     // 3 = ES3, 2 = ES2, 0 = uninitialized
     private volatile int mActiveGLESMajor = 0;
@@ -90,6 +96,9 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
         public void doFrame(long frameTimeNanos) {
             mLock.lock();
             try {
+                if (!mStart || mEglFailed) {
+                    return;
+                }
                 final boolean presented = startDrawSurface(false);
                 notifyRefreshFramePresented(presented);
             } finally {
@@ -132,39 +141,48 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
         。或者暂停状态下 seek，seek 之后画面改变，纹理上的画面仍然是 seek 之前或者上一次 seek 的画面。
         所以这里使用独立线程主动拉取画面进行渲染，但是一直拉取画面，会导致发热情况严重，所以默认有 60帧率的限制。所以这块播放器默认帧率为 60帧。
          */
-        if (mStart) {
-            mDrawHandler.post(new Runnable() {
+        final Handler drawHandler = mDrawHandler;
+        final long taskGeneration = mRenderGeneration;
+        if (mStart && drawHandler != null) {
+            drawHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    if (!mIsFirstFrame) {
-                        mLock.lock();
-                        final boolean presented = startDrawSurface(true);
-                        notifyDecodedFramePresented(presented);
+                    mLock.lock();
+                    try {
+                        if (taskGeneration != mRenderGeneration || !mStart || mEglFailed) {
+                            return;
+                        }
+                        if (!mIsFirstFrame) {
+                            final boolean presented = startDrawSurface(true);
+                            notifyDecodedFramePresented(presented);
+                        } else {
+                            mIsFirstFrame = false;
+                            final boolean presented = startDrawSurface(true);
+                            notifyDecodedFramePresented(presented);
+                            refreshRender(false);
+                        }
+                    } finally {
                         mLock.unlock();
-                    } else {
-                        mIsFirstFrame = false;
-                        mLock.lock();
-                        final boolean presented = startDrawSurface(true);
-                        notifyDecodedFramePresented(presented);
-                        mLock.unlock();
-                        refreshRender(false);
                     }
                 }
             });
         }
     }
 
-    private synchronized boolean startDrawSurface(boolean isNewFrame) {
+    /** Must be called while holding mLock. */
+    private boolean startDrawSurface(boolean isNewFrame) {
         try {
-            if (!mStart) {
-                LiteavLog.e(TAG, "draw thread is dead");
+            if (!mStart || mEglFailed || mEGLDisplay == EGL14.EGL_NO_DISPLAY
+                    || mEGLSurfaceEncoder == EGL14.EGL_NO_SURFACE
+                    || mEGLContextEncoder == EGL14.EGL_NO_CONTEXT) {
                 return false;
             }
             saveCurrentEglEnvironment();
             if (!makeCurrent(1)) {
                 return false;
             }
-            if (!mOutPutSurface.isValid()) {
+            if (mOutPutSurface == null || !mOutPutSurface.isValid()
+                    || mSurfaceTexture == null || mTextureRender == null) {
                 return false;
             }
 
@@ -198,7 +216,41 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     public boolean initOpengl(Surface surface, boolean needClearOld) {
+        mLock.lock();
+        try {
+            return initOpenglLocked(surface, needClearOld);
+        } finally {
+            mLock.unlock();
+        }
+    }
+
+    /** Must be called while holding mLock. */
+    private boolean initOpenglLocked(Surface surface, boolean needClearOld) {
         LiteavLog.i(TAG, "initOpengl " + (null == surface ? "null" : ""));
+        if (surface == null || !surface.isValid()) {
+            LiteavLog.e(TAG, "initOpengl rejected invalid output Surface, generation="
+                    + mRenderGeneration + ", thread=" + Thread.currentThread().getName());
+            return false;
+        }
+
+        final long generation = ++mRenderGeneration;
+        // This also makes init-after-detach safe: no old draw callback may
+        // touch the EGL objects created below.
+        mStart = false;
+        mEglFailed = false;
+        if (mEGLDisplay != EGL14.EGL_NO_DISPLAY || mSurfaceTexture != null
+                || mInputSurface != null) {
+            if (mChoreographer != null) {
+                mChoreographer.removeFrameCallback(mRefreshFrameCallback);
+                mChoreographer = null;
+            }
+            if (mDrawHandler != null) {
+                mDrawHandler.removeCallbacksAndMessages(null);
+            }
+            LiteavLog.i(TAG, "releasing previous EGL before init, generation=" + generation
+                    + ", thread=" + Thread.currentThread().getName());
+            eglUninstallLocked(true);
+        }
         isReleased = false;
         mIsFirstFrame = true;
         boolean bRet = true;
@@ -217,7 +269,8 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
         } while (false);
 
         if (!bRet) {
-            releaseEgl();
+            eglUninstallLocked(true);
+            isReleased = true;
             restoreEglEnvironment();
             return bRet;
         }
@@ -225,6 +278,11 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
         setup(needClearOld);
 
         restoreEglEnvironment();
+        LiteavLog.i(TAG, "initOpengl success, generation=" + generation
+                + ", display=" + eglIdentity(mEGLDisplay)
+                + ", context=" + eglIdentity(mEGLContextEncoder)
+                + ", surface=" + eglIdentity(mEGLSurfaceEncoder)
+                + ", thread=" + Thread.currentThread().getName());
         return true;
     }
 
@@ -406,7 +464,12 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     private boolean checkEglError(String msg, boolean needPrintMsg) {
         int error = 0;
         if ((error = EGL14.eglGetError()) != EGL14.EGL_SUCCESS) {
-            LiteavLog.e(TAG, "checkEglError: " + msg + "error: " + error);
+            LiteavLog.e(TAG, "checkEglError: " + msg + " error=" + error
+                    + " generation=" + mRenderGeneration
+                    + " display=" + eglIdentity(mEGLDisplay)
+                    + " context=" + eglIdentity(mEGLContextEncoder)
+                    + " surface=" + eglIdentity(mEGLSurfaceEncoder)
+                    + " thread=" + Thread.currentThread().getName());
             return false;
         } else if (needPrintMsg) {
             LiteavLog.e(TAG, msg);
@@ -416,24 +479,64 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     public boolean makeCurrent(int index) {
-        if (index == 0) {
-            if (!EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext)) {
-                checkEglError("makeCurrent");
+        // All current callers already hold mLock. ReentrantLock also makes
+        // this safe for any future direct caller without introducing a second
+        // synchronization domain.
+        mLock.lock();
+        try {
+            if (mEglFailed || mEGLDisplay == EGL14.EGL_NO_DISPLAY) {
                 return false;
             }
-        } else {
-            if (!EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurfaceEncoder, mEGLSurfaceEncoder, mEGLContextEncoder)) {
-                checkEglError("makeCurrent");
-                return false;
+            final boolean success;
+            if (index == 0) {
+                success = EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext);
+            } else {
+                success = EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurfaceEncoder,
+                        mEGLSurfaceEncoder, mEGLContextEncoder);
             }
+            if (!success) {
+                final int error = EGL14.eglGetError();
+                logEglFailure("makeCurrent", error);
+            }
+            return success;
+        } finally {
+            mLock.unlock();
         }
-        return true;
     }
 
     public boolean swapBuffers() {
-        boolean result = EGL14.eglSwapBuffers(mEGLDisplay, mEGLSurfaceEncoder);
-        checkEglError("eglSwapBuffers", false);
-        return result;
+        mLock.lock();
+        try {
+            if (mEglFailed || mEGLDisplay == EGL14.EGL_NO_DISPLAY
+                    || mEGLSurfaceEncoder == EGL14.EGL_NO_SURFACE) {
+                return false;
+            }
+            boolean result = EGL14.eglSwapBuffers(mEGLDisplay, mEGLSurfaceEncoder);
+            final int error = EGL14.eglGetError();
+            if (error != EGL14.EGL_SUCCESS) {
+                logEglFailure("eglSwapBuffers", error);
+                return false;
+            }
+            return result;
+        } finally {
+            mLock.unlock();
+        }
+    }
+
+    private void logEglFailure(String operation, int error) {
+        mEglFailed = true;
+        mStart = false;
+        LiteavLog.e(TAG, operation + " failed, error=" + error
+                + " generation=" + mRenderGeneration
+                + " display=" + eglIdentity(mEGLDisplay)
+                + " context=" + eglIdentity(mEGLContextEncoder)
+                + " surface=" + eglIdentity(mEGLSurfaceEncoder)
+                + " outputSurface=" + (mOutPutSurface == null ? "null" : mOutPutSurface.hashCode())
+                + " thread=" + Thread.currentThread().getName());
+    }
+
+    private String eglIdentity(Object eglObject) {
+        return eglObject == null ? "null" : String.valueOf(eglObject.hashCode());
     }
 
     private void saveCurrentEglEnvironment() {
@@ -513,8 +616,14 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
         }
     }
 
+    /** Must be called while holding mLock. */
     private void releaseEgl() {
-        if (mEGLDisplay != EGL14.EGL_NO_DISPLAY) {
+        LiteavLog.i(TAG, "eglUninstall start, generation=" + mRenderGeneration
+                + ", display=" + eglIdentity(mEGLDisplay)
+                + ", context=" + eglIdentity(mEGLContextEncoder)
+                + ", surface=" + eglIdentity(mEGLSurfaceEncoder)
+                + ", thread=" + Thread.currentThread().getName());
+        if (mEGLDisplay != EGL14.EGL_NO_DISPLAY && !mEglFailed) {
             EGL14.eglMakeCurrent(mEGLDisplay, EGL14.EGL_NO_SURFACE,
                     EGL14.EGL_NO_SURFACE,
                     EGL14.EGL_NO_CONTEXT);
@@ -526,20 +635,25 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
             EGL14.eglDestroyContext(mEGLDisplay, mEGLContextEncoder);
         }
 
-        EGL14.eglTerminate(mEGLDisplay);
+        if (mEGLDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglTerminate(mEGLDisplay);
+        }
 
         mEGLDisplay = EGL14.EGL_NO_DISPLAY;
         mEGLSurfaceEncoder = EGL14.EGL_NO_SURFACE;
         mEGLContextEncoder = EGL14.EGL_NO_CONTEXT;
         mActiveGLESMajor = 0;
+        mOutPutSurface = null;
+        LiteavLog.i(TAG, "eglUninstall end, generation=" + mRenderGeneration
+                + ", thread=" + Thread.currentThread().getName());
     }
 
-    private void eglUninstall(boolean needReleaseDecodeSurface) {
-        if (!makeCurrent(1)) {
-            LiteavLog.e(TAG, "makeCurrent error");
-            return;
-        }
-        if (mTextureRender != null) {
+    /** Must be called while holding mLock. */
+    private void eglUninstallLocked(boolean needReleaseDecodeSurface) {
+        LiteavLog.i(TAG, "eglUninstallLocked start, generation=" + mRenderGeneration
+                + ", thread=" + Thread.currentThread().getName());
+        final boolean current = makeCurrent(1);
+        if (current && mTextureRender != null) {
             mTextureRender.deleteTexture();
         }
         
@@ -559,26 +673,50 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
             mSurfaceTexture.release();
             mSurfaceTexture = null;
         }
+        mEglFailed = false;
     }
 
     public void startRender() {
-        LiteavLog.i(TAG, "called start render");
-        if (mDrawHandlerThread.isAlive()) {
-            LiteavLog.e(TAG, "old draw thread is alive, stop first");
-            mDrawHandlerThread.quitSafely();
-        }
-        mDrawHandlerThread = new HandlerThread(TAG);
-        mDrawHandlerThread.start();
-        mDrawHandler = new Handler(mDrawHandlerThread.getLooper());
-        mStart = true;
-
-        // 在渲染线程上初始化 Choreographer，使 VSync 回调直接派发到本线程，零线程切换
-        mDrawHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                mChoreographer = Choreographer.getInstance();
+        mLock.lock();
+        try {
+            LiteavLog.i(TAG, "called start render, generation=" + mRenderGeneration
+                    + ", thread=" + Thread.currentThread().getName());
+            if (mEglFailed || mEGLDisplay == EGL14.EGL_NO_DISPLAY
+                    || mEGLSurfaceEncoder == EGL14.EGL_NO_SURFACE) {
+                LiteavLog.e(TAG, "start render rejected because EGL is unavailable, generation="
+                        + mRenderGeneration);
+                return;
             }
-        });
+            if (mDrawHandlerThread != null && mDrawHandlerThread.isAlive()) {
+                LiteavLog.w(TAG, "old draw thread is alive, stopping queued work first");
+                if (mDrawHandler != null) {
+                    mDrawHandler.removeCallbacksAndMessages(null);
+                }
+                mDrawHandlerThread.quitSafely();
+            }
+            mDrawHandlerThread = new HandlerThread(TAG);
+            mDrawHandlerThread.start();
+            mDrawHandler = new Handler(mDrawHandlerThread.getLooper());
+            mStart = true;
+
+            // 在渲染线程上初始化 Choreographer，使 VSync 回调直接派发到本线程，零线程切换
+            final long generation = mRenderGeneration;
+            mDrawHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    mLock.lock();
+                    try {
+                        if (generation == mRenderGeneration && mStart && !mEglFailed) {
+                            mChoreographer = Choreographer.getInstance();
+                        }
+                    } finally {
+                        mLock.unlock();
+                    }
+                }
+            });
+        } finally {
+            mLock.unlock();
+        }
     }
 
     public void refreshRender() {
@@ -592,15 +730,25 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
     public void refreshRender(
             final boolean isForcePullFrame,
             final OnFramePresentedListener onFramePresented) {
-        if (null == mDrawHandler) {
+        final Handler drawHandler = mDrawHandler;
+        final long taskGeneration = mRenderGeneration;
+        if (null == drawHandler) {
             if (onFramePresented != null) {
                 onFramePresented.onFramePresented(false);
             }
             return;
         }
-        mDrawHandler.post(new Runnable() {
+        drawHandler.post(new Runnable() {
             @Override
             public void run() {
+                mLock.lock();
+                try {
+                    if (taskGeneration != mRenderGeneration || !mStart || mEglFailed) {
+                        return;
+                    }
+                } finally {
+                    mLock.unlock();
+                }
                 if (onFramePresented != null) {
                     mNextRefreshFramePresented = onFramePresented;
                 }
@@ -666,56 +814,80 @@ public class FTXEGLRender implements SurfaceTexture.OnFrameAvailableListener {
         listener.onFramePresented(true);
     }
 
-    public synchronized void resumeRender() {
+    public void resumeRender() {
         mLock.lock();
-        mStart = true;
-        mLock.unlock();
+        try {
+            if (!mEglFailed && mEGLDisplay != EGL14.EGL_NO_DISPLAY) {
+                mStart = true;
+            }
+        } finally {
+            mLock.unlock();
+        }
     }
 
-    public synchronized void pauseRender() {
+    public void pauseRender() {
         mLock.lock();
-        mStart = false;
-        mLock.unlock();
+        try {
+            mStart = false;
+        } finally {
+            mLock.unlock();
+        }
     }
 
-    public synchronized void stopRender() {
+    public void stopRender() {
         stopRender(true);
     }
 
-    public synchronized void stopRender(boolean isCompleteRelease) {
-        if (isReleased) {
-            LiteavLog.i(TAG, "stopRender return, already released");
-            return;
-        }
-        LiteavLog.i(TAG, "stopRender");
-        // unLock render thread
-        mStart = false;
-        mRefreshFramesLeft = 0;
-        if (mChoreographer != null) {
-            mChoreographer.removeFrameCallback(mRefreshFrameCallback);
-            mChoreographer = null;
-        }
-        mRotation = 0;
-        if (null != mTextureRender) {
-            mTextureRender.setRotationAngle(0);
-        }
-        saveCurrentEglEnvironment();
-        final boolean contextCompare = mEGLContextEncoder.equals(mEGLSavedContext);
-        eglUninstall(isCompleteRelease);
-        if (null != mDrawHandlerThread) {
-            mDrawHandlerThread.quitSafely();
-            mDrawHandler = null;
-        }
+    public void stopRender(boolean isCompleteRelease) {
+        mLock.lock();
+        try {
+            if (isReleased) {
+                LiteavLog.i(TAG, "stopRender ignored, already released, generation="
+                        + mRenderGeneration + ", thread=" + Thread.currentThread().getName());
+                return;
+            }
+            ++mRenderGeneration;
+            LiteavLog.i(TAG, "stopRender start, generation=" + mRenderGeneration
+                    + ", thread=" + Thread.currentThread().getName());
+            // mLock is also held by every draw/makeCurrent/swap path. This
+            // makes acquiring this lock the point at which all in-flight EGL
+            // work has completed before teardown begins.
+            mStart = false;
+            mEglFailed = false;
+            mRefreshFramesLeft = 0;
+            if (mChoreographer != null) {
+                mChoreographer.removeFrameCallback(mRefreshFrameCallback);
+                mChoreographer = null;
+            }
+            mRotation = 0;
+            if (null != mTextureRender) {
+                mTextureRender.setRotationAngle(0);
+            }
+            saveCurrentEglEnvironment();
+            final boolean contextCompare = mEGLContextEncoder.equals(mEGLSavedContext);
+            eglUninstallLocked(isCompleteRelease);
+            if (null != mDrawHandler) {
+                mDrawHandler.removeCallbacksAndMessages(null);
+            }
+            if (null != mDrawHandlerThread) {
+                mDrawHandlerThread.quitSafely();
+                mDrawHandler = null;
+            }
 
-        mEnableFrameCopy = false;
-        mFrameCopyListener = null;
-        mCachedPixelFrame = null;
+            mEnableFrameCopy = false;
+            mFrameCopyListener = null;
+            mCachedPixelFrame = null;
 
-        if (!contextCompare) {
-            LiteavLog.d(TAG, "restoreEglEnvironment");
-            restoreEglEnvironment();
+            if (!contextCompare) {
+                LiteavLog.d(TAG, "restoreEglEnvironment");
+                restoreEglEnvironment();
+            }
+            isReleased = true;
+            LiteavLog.i(TAG, "stopRender end, generation=" + mRenderGeneration
+                    + ", thread=" + Thread.currentThread().getName());
+        } finally {
+            mLock.unlock();
         }
-        isReleased = true;
     }
 
     public Surface getInputSurface() {

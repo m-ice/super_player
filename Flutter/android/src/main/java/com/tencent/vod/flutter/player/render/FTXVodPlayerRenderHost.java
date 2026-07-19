@@ -21,7 +21,10 @@ public abstract class FTXVodPlayerRenderHost extends FTXBasePlayer implements FT
     @Override
     public void setUpPlayerView(FTXRenderView renderView) {
         if (null != renderView) {
-            LiteavLog.i(TAG, "start setUpPlayerView:" + renderView.getViewId() + ", player:" + hashCode());
+            LiteavLog.i(TAG, "start setUpPlayerView, viewId=" + renderView.getViewId()
+                    + ", previousViewId=" + getAttachedViewId()
+                    + ", player=" + hashCode()
+                    + ", thread=" + Thread.currentThread().getName());
             mCurRenderView = renderView;
             attachRenderView(renderView.getViewId());
             renderView.setPlayer(this);
@@ -44,6 +47,8 @@ public abstract class FTXVodPlayerRenderHost extends FTXBasePlayer implements FT
                     + ", currentViewId:" + getAttachedViewId() + ", player:" + hashCode());
             return;
         }
+        LiteavLog.i(TAG, "detachRenderView, viewId=" + viewId + ", player=" + hashCode()
+                + ", thread=" + Thread.currentThread().getName());
         setRenderView(null);
         mCurRenderView = null;
         clearAttachedRenderView(viewId);
@@ -52,7 +57,10 @@ public abstract class FTXVodPlayerRenderHost extends FTXBasePlayer implements FT
     @Override
     public void setRenderView(FTXRenderCarrier textureView) {
         if (null != textureView) {
-            LiteavLog.i(TAG, "start bind Player:" + textureView + ", player:" + hashCode());
+            LiteavLog.i(TAG, "start bind Player, view=" + textureView.hashCode()
+                    + ", attachedViewId=" + getAttachedViewId()
+                    + ", player=" + hashCode()
+                    + ", thread=" + Thread.currentThread().getName());
             textureView.bindPlayer(this);
             mRenderCarrier = textureView;
         } else {
@@ -73,7 +81,11 @@ public abstract class FTXVodPlayerRenderHost extends FTXBasePlayer implements FT
     }
 
     private void removeRenderView() {
-        LiteavLog.i(TAG, "start removeRenderView, player:" + hashCode());
+        LiteavLog.i(TAG, "start removeRenderView, view="
+                + (mRenderCarrier == null ? "null" : mRenderCarrier.hashCode())
+                + ", attachedViewId=" + getAttachedViewId()
+                + ", player=" + hashCode()
+                + ", thread=" + Thread.currentThread().getName());
         if (null != mRenderCarrier) {
             mRenderCarrier.bindPlayer(null);
         }

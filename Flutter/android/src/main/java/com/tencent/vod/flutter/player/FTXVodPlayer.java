@@ -8,6 +8,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import androidx.annotation.NonNull;
 
 import com.tencent.liteav.base.util.LiteavLog;
@@ -73,6 +75,7 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
         FtxMessages.TXFlutterVodPlayerApi, FtxMessages.VoidResult {
 
     private static final String TAG = "FTXVodPlayer";
+
     // Flutter 侧用于确认 resume 前缓存帧已经提交到 Texture 的插件事件，不与 LiteAV SDK 事件冲突。
     private static final int PLAY_EVT_RESUME_FRAME_RENDERED = 10001;
     private static final int PLAY_EVT_FIRST_FRAME_RENDERED = 10002;
@@ -497,6 +500,26 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
                 mVodPlayer.resume();
                 return;
             }
+            final AtomicBoolean resumeFrameReported = new AtomicBoolean(false);
+            // A resumed player may not emit RCV_FIRST_I_FRAME again. Arm the
+            // render-side decoded-frame acknowledgement before resuming so
+            // Dart can reveal the cover for an already prepared player.
+            carrier.awaitNextDecodedFramePresented(new FTXEGLRender.OnFramePresentedListener() {
+                @Override
+                public void onFramePresented(boolean presented) {
+                    if (!presented || !resumeFrameReported.compareAndSet(false, true)) return;
+                    mUIHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (generation != mResumeRenderGeneration || mVodPlayer == null) return;
+                            final Map<String, Object> event = new HashMap<>();
+                            event.put("event", PLAY_EVT_RESUME_FRAME_RENDERED);
+                            event.put("description", "resume_frame_rendered");
+                            mVodFlutterApi.onPlayerEvent(event, FTXVodPlayer.this);
+                        }
+                    });
+                }
+            });
             // 缓存帧呈现与解码恢复必须串行：不能在缓存帧还未写入 Texture 时就让
             // 解码器改写 Surface，否则 Flutter 在封面淡出时仍会看到一帧空内容。
             carrier.reDrawVod(false, new FTXEGLRender.OnFramePresentedListener() {
@@ -506,8 +529,7 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
                             @Override
                             public void run() {
                                 if (generation != mResumeRenderGeneration || mVodPlayer == null) return;
-                                mVodPlayer.resume();
-                                if (cacheFramePresented) {
+                                if (cacheFramePresented && resumeFrameReported.compareAndSet(false, true)) {
                                     final Map<String, Object> event = new HashMap<>();
                                     event.put("event", PLAY_EVT_RESUME_FRAME_RENDERED);
                                     event.put("description", "resume_frame_rendered");
@@ -517,6 +539,14 @@ public class FTXVodPlayer extends FTXVodPlayerRenderHost implements ITXVodPlayLi
                         });
                     }
                 });
+            // The redraw callback is a visual confirmation only. It is not a
+            // reliable completion signal: when the TextureView has no frame
+            // to present, the callback may never arrive. Waiting for it here
+            // leaves the native player paused forever after background/resume.
+            // The current carrier has already been attached by the Dart
+            // SurfaceReady gate, so resume decoding immediately and let the
+            // normal first-frame-presented event confirm visible output.
+            mVodPlayer.resume();
         }
     }
 
